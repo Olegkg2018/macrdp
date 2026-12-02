@@ -1,5 +1,5 @@
 //! Збирання RDP-сервера: NLA (CredSSP) із вбудованими обліковими даними, ліміт спроб, одна сесія, звільнення модифікаторів.
-use crate::capture::{CaptureDisplay, SourceFactory};
+use crate::capture::{CaptureDisplay, FitFn, SourceFactory};
 use crate::clip::{ClipFactory, ClipboardPort};
 use crate::config::Config;
 use crate::gfx::{GfxFactory, H264Settings, SharedGfx};
@@ -48,9 +48,12 @@ impl ConnectionHandler for Gate {
     }
 }
 
-pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input: RdpInput, limiter: Arc<Mutex<AttemptLimiter>>, h264: Option<H264Settings>, clipboard: Option<Arc<dyn ClipboardPort>>) -> Result<RdpServer> {
+pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input: RdpInput, limiter: Arc<Mutex<AttemptLimiter>>, h264: Option<H264Settings>, clipboard: Option<Arc<dyn ClipboardPort>>, fit: Option<FitFn>) -> Result<RdpServer> {
     let suppressed = Arc::new(AtomicBool::new(false));
     let mut display = CaptureDisplay::new(source, cfg.fps, suppressed.clone())?;
+    if let Some(f) = fit {
+        display = display.with_fit(f);
+    }
     let shared: SharedGfx = Arc::default();
     if let Some(h) = h264 {
         display = display.with_h264(shared.clone(), h);

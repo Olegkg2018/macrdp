@@ -1,6 +1,6 @@
 //! macOS: захоплення екрана (xcap) і ввід (CGEvent). Потребує дозволів у «Системні параметри → Приватність»:
 //! «Запис екрана» і «Універсальний доступ» для програми, що запускає macrdp (Термінал / LaunchAgent).
-use crate::capture::{Frame, FrameSource, SourceFactory};
+use crate::capture::{FitFn, Frame, FrameSource, SourceFactory};
 use crate::input::{Button, InputAction, InputSink};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -8,7 +8,7 @@ use bytes::Bytes;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Параметри екрана: розмір «робочого столу» в пікселях кадру і скільки точок macOS у одному пікселі кадру.
@@ -21,7 +21,16 @@ struct Geometry {
     src_h: usize,
     origin_x: f64,
     origin_y: f64,
+    /// Ширина екрана в точках macOS
+    pts_w: f64,
     points_per_px: f64,
+}
+
+/// Геометрія спільна для захоплення, вводу й підбору розміру під вікно клієнта (змінюється при підключенні).
+type SharedGeo = Arc<Mutex<Geometry>>;
+
+fn geo_of(g: &SharedGeo) -> Geometry {
+    *g.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn primary_monitor() -> Result<xcap::Monitor> {
@@ -43,24 +52,30 @@ fn probe(max_width: usize) -> Result<Geometry> {
         src_h: ih as usize,
         origin_x: m.x().unwrap_or(0) as f64,
         origin_y: m.y().unwrap_or(0) as f64,
+        pts_w,
         points_per_px: pts_w / f64::from(w),
     })
 }
 
 struct MacSource {
     monitor: xcap::Monitor,
-    geo: Geometry,
+    geo: SharedGeo,
+    /// Накопичувачі для рядка статистики: (кадрів, мс на знімок екрана, мс на масштабування, початок вікна)
+    stats: (u32, f64, f64, Instant),
 }
 
 #[async_trait]
 impl FrameSource for MacSource {
     fn size(&self) -> (u16, u16) {
-        (self.geo.width, self.geo.height)
+        let g = geo_of(&self.geo);
+        (g.width, g.height)
     }
 
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        let (monitor, geo) = (&self.monitor, self.geo);
+        let (monitor, geo) = (&self.monitor, geo_of(&self.geo));
+        let mut timing = (0.0f64, 0.0f64);
         let frame = tokio::task::block_in_place(|| -> Result<Option<Frame>> {
+            let t0 = Instant::now();
             let img = match monitor.capture_image() {
                 Ok(i) => i,
                 Err(e) => {
@@ -72,15 +87,26 @@ impl FrameSource for MacSource {
             if (iw, ih) != (geo.src_w, geo.src_h) {
                 return Ok(None); // розмір знімка змінився посеред сесії (інша роздільна здатність) — пропускаємо кадр
             }
+            let t1 = Instant::now();
             let out = crate::scale::downscale_rgba_to_bgra(img.as_raw(), iw, ih, usize::from(geo.width), usize::from(geo.height));
+            timing = ((t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
             Ok(Some(Frame { width: geo.width, height: geo.height, bgra: Bytes::from(out) }))
         })?;
+        if frame.is_some() {
+            let s = &mut self.stats;
+            (s.0, s.1, s.2) = (s.0 + 1, s.1 + timing.0, s.2 + timing.1);
+            if s.3.elapsed() >= Duration::from_secs(10) {
+                let n = f64::from(s.0);
+                tracing::info!("з них: знімок екрана macOS {:.1} мс, масштабування {:.1} мс", s.1 / n, s.2 / n);
+                self.stats = (0, 0.0, 0.0, Instant::now());
+            }
+        }
         Ok(frame)
     }
 }
 
 struct MacSink {
-    geo: Geometry,
+    geo: SharedGeo,
     pos: CGPoint,
     left_down: bool,
     right_down: bool,
@@ -107,7 +133,8 @@ impl InputSink for MacSink {
     fn apply(&mut self, action: InputAction) {
         match action {
             InputAction::MouseMove { x, y } => {
-                self.pos = CGPoint { x: self.geo.origin_x + f64::from(x) * self.geo.points_per_px, y: self.geo.origin_y + f64::from(y) * self.geo.points_per_px };
+                let g = geo_of(&self.geo);
+                self.pos = CGPoint { x: g.origin_x + f64::from(x) * g.points_per_px, y: g.origin_y + f64::from(y) * g.points_per_px };
                 let (ty, b) = if self.left_down {
                     (CGEventType::LeftMouseDragged, CGMouseButton::Left)
                 } else if self.right_down {
@@ -164,10 +191,21 @@ impl InputSink for MacSink {
     }
 }
 
-pub fn backend(max_width: usize) -> Result<(SourceFactory, Box<dyn InputSink>)> {
+pub fn backend(max_width: usize) -> Result<(SourceFactory, Box<dyn InputSink>, FitFn)> {
     let geo = probe(max_width)?;
     tracing::info!("екран: знімок {}×{} → кадр {}×{} ({:.2} точки macOS на піксель кадру)", geo.src_w, geo.src_h, geo.width, geo.height, geo.points_per_px);
-    let factory: SourceFactory = Arc::new(move || Ok(Box::new(MacSource { monitor: primary_monitor()?, geo }) as Box<dyn FrameSource>));
-    let sink = MacSink { geo, pos: CGPoint { x: geo.origin_x, y: geo.origin_y }, left_down: false, right_down: false, last_click: None };
-    Ok((factory, Box::new(sink)))
+    let shared: SharedGeo = Arc::new(Mutex::new(geo));
+    let for_source = shared.clone();
+    let factory: SourceFactory = Arc::new(move || Ok(Box::new(MacSource { monitor: primary_monitor()?, geo: for_source.clone(), stats: (0, 0.0, 0.0, Instant::now()) }) as Box<dyn FrameSource>));
+    let for_fit = shared.clone();
+    let fit: FitFn = Arc::new(move |cw, ch| {
+        let mut g = for_fit.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = crate::scale::fit_size(g.src_w, g.src_h, usize::from(cw), usize::from(ch), max_width);
+        g.width = w as u16;
+        g.height = h as u16;
+        g.points_per_px = g.pts_w / f64::from(g.width);
+        (g.width, g.height)
+    });
+    let sink = MacSink { geo: shared, pos: CGPoint { x: geo.origin_x, y: geo.origin_y }, left_down: false, right_down: false, last_click: None };
+    Ok((factory, Box::new(sink), fit))
 }

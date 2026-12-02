@@ -29,6 +29,9 @@ pub trait FrameSource: Send {
     async fn next_frame(&mut self) -> Result<Option<Frame>>;
 }
 
+/// Підбирає розмір робочого столу під вікно клієнта: (ширина, висота клієнта) → (ширина, висота кадру).
+pub type FitFn = Arc<dyn Fn(u16, u16) -> (u16, u16) + Send + Sync>;
+
 pub type SourceFactory = Arc<dyn Fn() -> Result<Box<dyn FrameSource>> + Send + Sync>;
 
 /// Тестове джерело: градієнт із рухомою смугою (не потребує macOS).
@@ -89,12 +92,19 @@ pub struct CaptureDisplay {
     fps: u32,
     suppressed: Arc<AtomicBool>,
     h264: Option<(SharedGfx, H264Settings)>,
+    fit: Option<FitFn>,
 }
 
 impl CaptureDisplay {
     pub fn new(factory: SourceFactory, fps: u32, suppressed: Arc<AtomicBool>) -> Result<Self> {
         let size = factory()?.size();
-        Ok(Self { factory, size, fps: fps.clamp(1, 60), suppressed, h264: None })
+        Ok(Self { factory, size, fps: fps.clamp(1, 60), suppressed, h264: None, fit: None })
+    }
+
+    /// Підганяти розмір кадру під вікно клієнта (інакше завжди розмір екрана Mac, і клієнт з іншими пропорціями бачить прокрутку).
+    pub fn with_fit(mut self, fit: FitFn) -> Self {
+        self.fit = Some(fit);
+        self
     }
 
     /// Увімкнути відправку H.264 через EGFX (якщо клієнт підтримує); інакше — бітмапи.
@@ -183,8 +193,12 @@ impl RdpServerDisplay for CaptureDisplay {
         DesktopSize { width: self.size.0, height: self.size.1 }
     }
 
-    /// Розмір робочого столу завжди дорівнює розміру екрана Mac: клієнт масштабує сам.
-    async fn request_initial_size(&mut self, _client: DesktopSize) -> DesktopSize {
+    /// Розмір робочого столу: екран Mac, вписаний у вікно клієнта (якщо задано `with_fit`), інакше розмір екрана.
+    async fn request_initial_size(&mut self, client: DesktopSize) -> DesktopSize {
+        if let Some(fit) = &self.fit {
+            self.size = fit(client.width, client.height);
+            tracing::info!("вікно клієнта {}×{} → розмір кадру {}×{}", client.width, client.height, self.size.0, self.size.1);
+        }
         DesktopSize { width: self.size.0, height: self.size.1 }
     }
 
@@ -266,6 +280,19 @@ mod tests {
     fn counting_display(n: Arc<std::sync::atomic::AtomicUsize>, fail_after: Option<usize>) -> CaptureDisplay {
         let factory: SourceFactory = Arc::new(move || Ok(Box::new(Counting { n: n.clone(), fail_after: None.or(fail_after) }) as Box<dyn FrameSource>));
         CaptureDisplay::new(factory, 30, Arc::new(AtomicBool::new(false))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn desktop_size_follows_client_window_when_fit_is_set() {
+        let factory: SourceFactory = Arc::new(|| Ok(Box::new(SyntheticSource::new(64, 40)) as Box<dyn FrameSource>));
+        let mut d = CaptureDisplay::new(factory.clone(), 30, Arc::new(AtomicBool::new(false))).unwrap();
+        let r = d.request_initial_size(DesktopSize { width: 1920, height: 1080 }).await;
+        assert_eq!((r.width, r.height), (64, 40), "без fit розмір екрана не змінюється");
+        let fit: FitFn = Arc::new(|cw, ch| (cw / 2, ch / 2));
+        let mut d = CaptureDisplay::new(factory, 30, Arc::new(AtomicBool::new(false))).unwrap().with_fit(fit);
+        let r = d.request_initial_size(DesktopSize { width: 1920, height: 1080 }).await;
+        assert_eq!((r.width, r.height), (960, 540));
+        assert_eq!((d.size().await.width, d.size().await.height), (960, 540), "size() узгоджений з request_initial_size");
     }
 
     #[tokio::test(start_paused = true)]

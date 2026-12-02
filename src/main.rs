@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
                 tracing::warn!("сервер слухає {} — переконайтесь, що це VPN-інтерфейс; у відкритий інтернет цей порт виставляти не можна", cfg.bind);
             }
             let ident = tls::ensure_identity(&dir)?;
-            let (source, sink) = backend(synthetic, max_width.clamp(640, 3840) as usize)?;
+            let (source, sink, fit) = backend(synthetic, max_width.clamp(640, 3840) as usize)?;
             let clipboard: Option<Arc<dyn clip::ClipboardPort>> = match (no_clipboard, synthetic) {
                 (true, _) => None,
                 (false, true) => Some(Arc::new(clip::MemClipboard::default())),
@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
             };
             let h264 = (!no_h264).then(|| gfx::H264Settings { fps: cfg.fps, bitrate_bps: (bitrate_mbps.clamp(0.5, 50.0) * 1_000_000.0) as u32, qp_max: qp_max.clamp(10, 51) });
             let limiter = Arc::new(Mutex::new(limiter::AttemptLimiter::standard()));
-            let mut srv = server::build(&cfg, &ident, source, input::RdpInput::new(sink), limiter, h264, clipboard)?;
+            let mut srv = server::build(&cfg, &ident, source, input::RdpInput::new(sink), limiter, h264, clipboard, fit)?;
             tracing::info!("macrdp слухає {} (відбиток {})", cfg.addr(), tls::fingerprint(&ident));
             srv.run().await?;
         }
@@ -120,15 +120,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn backend(synthetic: bool, max_width: usize) -> Result<(capture::SourceFactory, Box<dyn input::InputSink>)> {
+fn backend(synthetic: bool, max_width: usize) -> Result<(capture::SourceFactory, Box<dyn input::InputSink>, Option<capture::FitFn>)> {
     if synthetic {
         let max = std::env::var("MACRDP_SYNTHETIC_FRAMES").ok().and_then(|v| v.parse().ok());
         let f: capture::SourceFactory = Arc::new(move || Ok(Box::new(capture::SyntheticSource::new(1024, 640).limited(max)) as Box<dyn capture::FrameSource>));
-        return Ok((f, Box::new(input::RecordingSink::default())));
+        return Ok((f, Box::new(input::RecordingSink::default()), None));
     }
     #[cfg(target_os = "macos")]
     {
-        return mac::backend(max_width);
+        return mac::backend(max_width).map(|(f, s, fit)| (f, s, Some(fit)));
     }
     #[cfg(not(target_os = "macos"))]
     {

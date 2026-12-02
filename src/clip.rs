@@ -158,6 +158,7 @@ impl CliprdrBackend for ClipBackend {
             return;
         }
         self.started = true;
+        tracing::info!("буфер обміну: канал готовий (текст, до 1 МБ)");
         let (port, sender, last, stop, poll) = (self.port.clone(), self.sender.clone(), self.last.clone(), self.stop.clone(), self.poll);
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -171,6 +172,7 @@ impl CliprdrBackend for ClipBackend {
                 if *l != Some(h) {
                     *l = Some(h);
                     drop(l);
+                    tracing::info!("буфер обміну: на Mac новий текст ({} байт) — повідомляю Windows", text.len());
                     send(&sender, ClipboardMessage::SendInitiateCopy(text_formats()));
                 }
             }
@@ -192,12 +194,17 @@ impl CliprdrBackend for ClipBackend {
     fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let ids: Vec<u32> = available_formats.iter().map(|f| f.id.0).collect();
         if available_formats.iter().any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT) {
+            tracing::info!("буфер обміну: Windows скопіював текст (формати {ids:?}) — запитую");
             send(&self.sender, ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+        } else {
+            tracing::info!("буфер обміну: Windows скопіював не текст (формати {ids:?}) — ігнорую (передається лише текст)");
         }
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        tracing::info!("буфер обміну: Windows просить дані (формат {})", request.format.0);
         let reply = match (request.format == ClipboardFormatId::CF_UNICODETEXT, self.port.get_text()) {
             (true, Some(t)) if t.len() <= MAX_TEXT_BYTES => FormatDataResponse::new_unicode_string(&to_windows_newlines(&t)),
             _ => FormatDataResponse::new_error(),
@@ -208,16 +215,22 @@ impl CliprdrBackend for ClipBackend {
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         // UTF-16 + завершувальний нуль: не більше ~2 байтів на кожен байт ліміту
         if response.is_error() || response.data().len() > MAX_TEXT_BYTES * 2 + 2 {
+            tracing::warn!("буфер обміну: відповідь Windows відхилено (помилка або завеликий розмір: {} байт)", response.data().len());
             return;
         }
-        let Ok(text) = response.to_unicode_string() else { return };
+        let Ok(text) = response.to_unicode_string() else {
+            tracing::warn!("буфер обміну: не вдалося розібрати текст від Windows");
+            return;
+        };
         let text = to_mac_newlines(text.trim_end_matches('\0'));
         if text.is_empty() || text.len() > MAX_TEXT_BYTES {
             return;
         }
         // спершу запам'ятовуємо, щоб опитування не відправило цей самий текст назад
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash_of(&text));
-        if !self.port.set_text(&text) {
+        if self.port.set_text(&text) {
+            tracing::info!("буфер обміну: текст з Windows ({} байт) записано в буфер Mac", text.len());
+        } else {
             tracing::warn!("не вдалося записати текст у буфер обміну Mac");
         }
     }
