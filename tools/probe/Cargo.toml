@@ -1,0 +1,21 @@
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Тестовий RDP-клієнт (адаптація examples/screenshot IronRDP, Apache-2.0): підключається до macrdp, зберігає знімок екрана. Лише для перевірки на loopback."
+
+[dependencies]
+anyhow = "1"
+ironrdp = { version = "0.17", features = ["session", "connector", "graphics"] }
+ironrdp-blocking = "=0.10.0"
+ironrdp-pdu = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+pico-args = "0.5"
+sspi = { version = "0.21", features = ["network_client"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+tracing = { version = "0.1", features = ["log"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-rustls = "0.26"
+
+[workspace]

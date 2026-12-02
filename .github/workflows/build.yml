@@ -1,0 +1,25 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output macrdp target/aarch64-apple-darwin/release/macrdp target/x86_64-apple-darwin/release/macrdp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macrdp-universal
+          path: macrdp
