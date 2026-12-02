@@ -11,8 +11,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Коротке з'єднання, що завершилось помилкою, — це невдала спроба входу (поганий пароль, обрив під час CredSSP).
-pub const FAILED_LOGIN_MAX_SECS: u64 = 30;
+/// Неудачею входу вважається лише відмова CredSSP/NTLM через неправильні облікові дані (`LogonDenied`).
+/// Обрив з'єднання клієнтом (mstsc закриває першу спробу, поки ви підтверджуєте сертифікат) — не спроба підбору;
+/// інакше крізь SSH-тунель, де всі підключення мають адресу 127.0.0.1, легітимний користувач сам себе заблокував би.
+pub fn is_auth_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.to_string().contains("LogonDenied"))
+}
 
 pub struct Gate {
     pub limiter: Arc<Mutex<AttemptLimiter>>,
@@ -28,16 +32,16 @@ impl ConnectionHandler for Gate {
         !blocked
     }
 
-    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&anyhow::Error>) -> PostConnectionAction {
+    fn on_disconnected(&mut self, peer: SocketAddr, _duration: Duration, error: Option<&anyhow::Error>) -> PostConnectionAction {
         self.input.release_all();
         let mut l = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
         match error {
             None => l.record_success(peer.ip()),
-            Some(e) if duration.as_secs() < FAILED_LOGIN_MAX_SECS => {
+            Some(e) if is_auth_failure(e) => {
                 l.record_failure(peer.ip());
-                tracing::warn!(%peer, "невдала спроба входу або обрив під час входу: {e}");
+                tracing::warn!(%peer, "невдала спроба входу (неправильний логін або пароль)");
             }
-            Some(e) => tracing::info!(%peer, "сесію завершено з помилкою: {e}"),
+            Some(e) => tracing::info!(%peer, "з'єднання завершено з помилкою (не вхід за паролем, у ліміт не рахується): {e:#}"),
         }
         PostConnectionAction::Continue
     }
@@ -62,4 +66,65 @@ pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input:
         .build();
     server.set_credentials(Some(Credentials { username: cfg.username.clone(), password: cfg.password.clone(), domain: None }));
     Ok(server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{RdpInput, RecordingSink};
+    use anyhow::anyhow;
+
+    fn gate() -> (Gate, SocketAddr) {
+        let g = Gate { limiter: Arc::new(Mutex::new(AttemptLimiter::standard())), input: RdpInput::new(Box::new(RecordingSink::default())) };
+        (g, "127.0.0.1:50000".parse().unwrap())
+    }
+
+    fn denied() -> anyhow::Error {
+        anyhow!("LogonDenied: no candidate credential matched").context("[Credssp server error] custom error")
+    }
+
+    fn eof() -> anyhow::Error {
+        anyhow!("peer closed connection without sending TLS close_notify").context("[read frame by hint] custom error")
+    }
+
+    #[test]
+    fn only_wrong_password_is_an_auth_failure() {
+        assert!(is_auth_failure(&denied()));
+        assert!(!is_auth_failure(&eof()));
+        assert!(!is_auth_failure(&anyhow!("щось інше")));
+    }
+
+    #[test]
+    fn client_aborts_never_lock_the_user_out() {
+        let (mut g, peer) = gate();
+        for _ in 0..50 {
+            g.on_disconnected(peer, Duration::from_millis(300), Some(&eof()));
+        }
+        assert!(g.on_accept(peer), "обриви клієнта не мають блокувати адресу");
+    }
+
+    #[test]
+    fn five_wrong_passwords_block_and_success_resets() {
+        let (mut g, peer) = gate();
+        for _ in 0..4 {
+            g.on_disconnected(peer, Duration::from_secs(1), Some(&denied()));
+        }
+        g.on_disconnected(peer, Duration::from_secs(1), None); // вдалий вхід скидає лічильник
+        for _ in 0..4 {
+            g.on_disconnected(peer, Duration::from_secs(1), Some(&denied()));
+        }
+        assert!(g.on_accept(peer), "4 невдачі після скидання — ще не блокування");
+        g.on_disconnected(peer, Duration::from_secs(1), Some(&denied()));
+        assert!(!g.on_accept(peer), "5-та поспіль невдача блокує адресу");
+    }
+
+    #[test]
+    fn long_session_ending_with_wrong_password_error_still_counts_only_as_auth_failure() {
+        // тривалість більше не впливає: рахується лише тип помилки
+        let (mut g, peer) = gate();
+        for _ in 0..5 {
+            g.on_disconnected(peer, Duration::from_secs(3600), Some(&denied()));
+        }
+        assert!(!g.on_accept(peer));
+    }
 }

@@ -40,6 +40,11 @@ print('   розмір',w,'x',h,'унікальних зразків кольо�
 sys.exit(0 if (w,h)==(1024,640) and len(colors)>50 else 1)
 PY
 
+echo "== обриви клієнта не блокують"
+for i in $(seq 1 8); do (exec 3<>/dev/tcp/127.0.0.1/$PORT; sleep 0.2; exec 3>&-) 2>/dev/null; done
+sleep 0.5
+if shot "$PASS" "$MACRDP_DIR/after_aborts.png" && [ -s "$MACRDP_DIR/after_aborts.png" ]; then ok "після 8 обривів з'єднання правильний пароль усе ще пускає"; else bad "обриви клієнта заблокували адресу"; fi
+
 echo "== захист"
 rm -f "$MACRDP_DIR/bad.png"
 if shot 'wrong-password-123' "$MACRDP_DIR/bad.png"; then bad "неправильний пароль прийнято!"; else ok "неправильний пароль відхилено"; fi
