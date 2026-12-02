@@ -1,6 +1,7 @@
 //! Збирання RDP-сервера: NLA (CredSSP) із вбудованими обліковими даними, ліміт спроб, одна сесія, звільнення модифікаторів.
 use crate::capture::{CaptureDisplay, SourceFactory};
 use crate::config::Config;
+use crate::gfx::{GfxFactory, H264Settings, SharedGfx};
 use crate::input::RdpInput;
 use crate::limiter::AttemptLimiter;
 use anyhow::Result;
@@ -42,9 +43,13 @@ impl ConnectionHandler for Gate {
     }
 }
 
-pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input: RdpInput, limiter: Arc<Mutex<AttemptLimiter>>) -> Result<RdpServer> {
+pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input: RdpInput, limiter: Arc<Mutex<AttemptLimiter>>, h264: Option<H264Settings>) -> Result<RdpServer> {
     let suppressed = Arc::new(AtomicBool::new(false));
-    let display = CaptureDisplay::new(source, cfg.fps, suppressed.clone())?;
+    let mut display = CaptureDisplay::new(source, cfg.fps, suppressed.clone())?;
+    let shared: SharedGfx = Arc::default();
+    if let Some(h) = h264 {
+        display = display.with_h264(shared.clone(), h);
+    }
     let acceptor = ident.make_acceptor()?;
     let mut server = RdpServer::builder()
         .with_addr(cfg.addr())
@@ -53,6 +58,7 @@ pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input:
         .with_display_handler(display)
         .with_connection_handler(Some(Box::new(Gate { limiter, input })))
         .with_display_suppressed_handle(suppressed)
+        .with_gfx_factory(h264.map(|_| Box::new(GfxFactory::new(shared)) as Box<dyn ironrdp_server::GfxServerFactory>))
         .build();
     server.set_credentials(Some(Credentials { username: cfg.username.clone(), password: cfg.password.clone(), domain: None }));
     Ok(server)

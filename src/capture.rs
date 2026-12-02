@@ -1,4 +1,5 @@
 //! Джерело кадрів і адаптер до `RdpServerDisplay`. Кадр — BGRA, рядок = ширина × 4 байти.
+use crate::gfx::{GfxPath, H264Settings, Outcome, SharedGfx};
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -87,12 +88,19 @@ pub struct CaptureDisplay {
     size: (u16, u16),
     fps: u32,
     suppressed: Arc<AtomicBool>,
+    h264: Option<(SharedGfx, H264Settings)>,
 }
 
 impl CaptureDisplay {
     pub fn new(factory: SourceFactory, fps: u32, suppressed: Arc<AtomicBool>) -> Result<Self> {
         let size = factory()?.size();
-        Ok(Self { factory, size, fps: fps.clamp(1, 60), suppressed })
+        Ok(Self { factory, size, fps: fps.clamp(1, 60), suppressed, h264: None })
+    }
+
+    /// Увімкнути відправку H.264 через EGFX (якщо клієнт підтримує); інакше — бітмапи.
+    pub fn with_h264(mut self, shared: SharedGfx, cfg: H264Settings) -> Self {
+        self.h264 = Some((shared, cfg));
+        self
     }
 }
 
@@ -100,6 +108,7 @@ struct Updates {
     source: Box<dyn FrameSource>,
     interval: tokio::time::Interval,
     suppressed: Arc<AtomicBool>,
+    gfx: Option<GfxPath>,
 }
 
 #[async_trait]
@@ -113,6 +122,16 @@ impl RdpServerDisplayUpdates for Updates {
             let Some(f) = self.source.next_frame().await? else { continue };
             if !f.is_valid() {
                 continue;
+            }
+            if let Some(g) = self.gfx.as_mut() {
+                match tokio::task::block_in_place(|| g.submit(&f)) {
+                    Ok(Outcome::Handled) => continue,
+                    Ok(Outcome::NotAvailable) => {}
+                    Err(e) => {
+                        tracing::warn!("H.264 вимкнено до кінця сесії: {e:#}");
+                        g.disable();
+                    }
+                }
             }
             let (Some(w), Some(h), Some(stride)) = (NonZeroU16::new(f.width), NonZeroU16::new(f.height), NonZeroUsize::new(usize::from(f.width) * 4)) else {
                 continue;
@@ -137,7 +156,8 @@ impl RdpServerDisplay for CaptureDisplay {
         let source = (self.factory)()?;
         let mut interval = tokio::time::interval(Duration::from_millis(1000 / u64::from(self.fps)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Ok(Box::new(Updates { source, interval, suppressed: self.suppressed.clone() }))
+        let gfx = self.h264.as_ref().map(|(shared, cfg)| GfxPath::new(shared.clone(), *cfg));
+        Ok(Box::new(Updates { source, interval, suppressed: self.suppressed.clone(), gfx }))
     }
 }
 

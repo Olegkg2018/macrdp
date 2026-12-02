@@ -6,11 +6,16 @@ description = "Безкоштовний RDP-сервер для macOS: підк�
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+openh264 = "0.9"
+ironrdp-egfx = "0.3"
+ironrdp-core = "0.2"
+ironrdp-dvc = "0.8"
+ironrdp-svc = "0.8"
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-ironrdp-server = { version = "0.13", features = ["helper"] }
+ironrdp-server = { version = "0.13", features = ["helper", "egfx"] }
 rcgen = "0.14"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

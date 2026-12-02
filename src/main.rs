@@ -1,5 +1,7 @@
 mod capture;
 mod config;
+mod gfx;
+mod h264;
 mod input;
 mod limiter;
 #[cfg(target_os = "macos")]
@@ -39,6 +41,12 @@ enum Cmd {
         /// Тестове джерело кадрів замість екрана Mac (для перевірки без дозволів)
         #[arg(long)]
         synthetic: bool,
+        /// Не використовувати H.264 (EGFX): лише бітмапи RDP 6.0 — повільніше, але сумісно з будь-яким клієнтом
+        #[arg(long)]
+        no_h264: bool,
+        /// Цільовий бітрейт H.264, Мбіт/с (для повільного каналу зменшіть до 3–4)
+        #[arg(long, default_value_t = 8.0)]
+        bitrate_mbps: f32,
     },
     /// Показати відбиток сертифіката (звірте в mstsc при першому підключенні)
     Fingerprint,
@@ -76,7 +84,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Fingerprint => println!("{}", tls::fingerprint(&tls::ensure_identity(&dir)?)),
         Cmd::LaunchAgent => print!("{}", launch_agent_plist()?),
-        Cmd::Run { bind, synthetic } => {
+        Cmd::Run { bind, synthetic, no_h264, bitrate_mbps } => {
             let mut cfg = config::Config::load(&cfg_path).context("спершу виконайте `macrdp init`")?;
             if let Some(b) = bind {
                 cfg.bind = b;
@@ -86,8 +94,9 @@ async fn main() -> Result<()> {
             }
             let ident = tls::ensure_identity(&dir)?;
             let (source, sink) = backend(synthetic)?;
+            let h264 = (!no_h264).then(|| gfx::H264Settings { fps: cfg.fps, bitrate_bps: (bitrate_mbps.clamp(0.5, 50.0) * 1_000_000.0) as u32 });
             let limiter = Arc::new(Mutex::new(limiter::AttemptLimiter::standard()));
-            let mut srv = server::build(&cfg, &ident, source, input::RdpInput::new(sink), limiter)?;
+            let mut srv = server::build(&cfg, &ident, source, input::RdpInput::new(sink), limiter, h264)?;
             tracing::info!("macrdp слухає {} (відбиток {})", cfg.addr(), tls::fingerprint(&ident));
             srv.run().await?;
         }
