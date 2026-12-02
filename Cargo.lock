@@ -2278,6 +2278,7 @@ dependencies = [
  "ironrdp-server",
  "ironrdp-svc",
  "openh264",
+ "rayon",
  "rcgen",
  "rpassword",
  "serde",

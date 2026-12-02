@@ -5,6 +5,7 @@ mod gfx;
 mod h264;
 mod input;
 mod limiter;
+mod scale;
 #[cfg(target_os = "macos")]
 mod mac;
 mod server;
@@ -46,8 +47,14 @@ enum Cmd {
         #[arg(long)]
         no_h264: bool,
         /// Цільовий бітрейт H.264, Мбіт/с (для повільного каналу зменшіть до 3–4)
-        #[arg(long, default_value_t = 8.0)]
+        #[arg(long, default_value_t = 12.0)]
         bitrate_mbps: f32,
+        /// Найбільше квантування H.264, 10–51: менше — чіткіший текст, але більше трафіку при русі (типово 30)
+        #[arg(long, default_value_t = 30)]
+        qp_max: u8,
+        /// Найбільша ширина кадру в пікселях: екран Retina зменшується до цієї ширини (типово 1920; 2880 — рідна якість, але важче)
+        #[arg(long, default_value_t = 1920)]
+        max_width: u32,
         /// Не синхронізувати буфер обміну (за замовчуванням передається лише текст в обидва боки)
         #[arg(long)]
         no_clipboard: bool,
@@ -88,7 +95,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Fingerprint => println!("{}", tls::fingerprint(&tls::ensure_identity(&dir)?)),
         Cmd::LaunchAgent => print!("{}", launch_agent_plist()?),
-        Cmd::Run { bind, synthetic, no_h264, bitrate_mbps, no_clipboard } => {
+        Cmd::Run { bind, synthetic, no_h264, bitrate_mbps, qp_max, max_width, no_clipboard } => {
             let mut cfg = config::Config::load(&cfg_path).context("спершу виконайте `macrdp init`")?;
             if let Some(b) = bind {
                 cfg.bind = b;
@@ -97,13 +104,13 @@ async fn main() -> Result<()> {
                 tracing::warn!("сервер слухає {} — переконайтесь, що це VPN-інтерфейс; у відкритий інтернет цей порт виставляти не можна", cfg.bind);
             }
             let ident = tls::ensure_identity(&dir)?;
-            let (source, sink) = backend(synthetic)?;
+            let (source, sink) = backend(synthetic, max_width.clamp(640, 3840) as usize)?;
             let clipboard: Option<Arc<dyn clip::ClipboardPort>> = match (no_clipboard, synthetic) {
                 (true, _) => None,
                 (false, true) => Some(Arc::new(clip::MemClipboard::default())),
                 (false, false) => Some(Arc::new(clip::SystemClipboard)),
             };
-            let h264 = (!no_h264).then(|| gfx::H264Settings { fps: cfg.fps, bitrate_bps: (bitrate_mbps.clamp(0.5, 50.0) * 1_000_000.0) as u32 });
+            let h264 = (!no_h264).then(|| gfx::H264Settings { fps: cfg.fps, bitrate_bps: (bitrate_mbps.clamp(0.5, 50.0) * 1_000_000.0) as u32, qp_max: qp_max.clamp(10, 51) });
             let limiter = Arc::new(Mutex::new(limiter::AttemptLimiter::standard()));
             let mut srv = server::build(&cfg, &ident, source, input::RdpInput::new(sink), limiter, h264, clipboard)?;
             tracing::info!("macrdp слухає {} (відбиток {})", cfg.addr(), tls::fingerprint(&ident));
@@ -113,7 +120,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn backend(synthetic: bool) -> Result<(capture::SourceFactory, Box<dyn input::InputSink>)> {
+fn backend(synthetic: bool, max_width: usize) -> Result<(capture::SourceFactory, Box<dyn input::InputSink>)> {
     if synthetic {
         let max = std::env::var("MACRDP_SYNTHETIC_FRAMES").ok().and_then(|v| v.parse().ok());
         let f: capture::SourceFactory = Arc::new(move || Ok(Box::new(capture::SyntheticSource::new(1024, 640).limited(max)) as Box<dyn capture::FrameSource>));
@@ -121,10 +128,13 @@ fn backend(synthetic: bool) -> Result<(capture::SourceFactory, Box<dyn input::In
     }
     #[cfg(target_os = "macos")]
     {
-        return mac::backend();
+        return mac::backend(max_width);
     }
     #[cfg(not(target_os = "macos"))]
-    bail!("справжнє захоплення екрана доступне лише на macOS; для перевірки використайте --synthetic")
+    {
+        let _ = max_width;
+        bail!("справжнє захоплення екрана доступне лише на macOS; для перевірки використайте --synthetic")
+    }
 }
 
 fn launch_agent_plist() -> Result<String> {

@@ -11,15 +11,14 @@ use core_graphics::geometry::CGPoint;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Найбільша ширина кадру: ширші (Retina) екрани проріджуються цілим множником, щоб кодування RDP встигало.
-const MAX_WIDTH: u32 = 1920;
-
 /// Параметри екрана: розмір «робочого столу» в пікселях кадру і скільки точок macOS у одному пікселі кадру.
 #[derive(Clone, Copy)]
 struct Geometry {
     width: u16,
     height: u16,
-    factor: usize,
+    /// Розмір знімка екрана в пікселях (для Retina — удвічі більший за кадр)
+    src_w: usize,
+    src_h: usize,
     origin_x: f64,
     origin_y: f64,
     points_per_px: f64,
@@ -30,17 +29,18 @@ fn primary_monitor() -> Result<xcap::Monitor> {
     all.iter().find(|m| m.is_primary().unwrap_or(false)).cloned().or_else(|| all.into_iter().next()).ok_or_else(|| anyhow!("екранів не знайдено"))
 }
 
-fn probe() -> Result<Geometry> {
+fn probe(max_width: usize) -> Result<Geometry> {
     let m = primary_monitor()?;
     let img = m.capture_image().map_err(|e| anyhow!("захоплення екрана не вдалося (чи видано дозвіл «Запис екрана»?): {e}"))?;
     let (iw, ih) = (img.width(), img.height());
-    let factor = (iw as usize).div_ceil(MAX_WIDTH as usize).max(1);
-    let (w, h) = ((iw as usize / factor) as u16, (ih as usize / factor) as u16);
+    let (w, h) = crate::scale::target_size(iw as usize, ih as usize, max_width);
+    let (w, h) = (w as u16, h as u16);
     let pts_w = m.width().map_err(|e| anyhow!("{e}"))? as f64;
     Ok(Geometry {
         width: w,
         height: h,
-        factor,
+        src_w: iw as usize,
+        src_h: ih as usize,
         origin_x: m.x().unwrap_or(0) as f64,
         origin_y: m.y().unwrap_or(0) as f64,
         points_per_px: pts_w / f64::from(w),
@@ -69,22 +69,10 @@ impl FrameSource for MacSource {
                 }
             };
             let (iw, ih) = (img.width() as usize, img.height() as usize);
-            let (w, h, f) = (usize::from(geo.width), usize::from(geo.height), geo.factor);
-            if iw < w * f || ih < h * f {
-                return Ok(None); // розмір змінився посеред сесії (інша роздільна здатність) — пропускаємо кадр
+            if (iw, ih) != (geo.src_w, geo.src_h) {
+                return Ok(None); // розмір знімка змінився посеред сесії (інша роздільна здатність) — пропускаємо кадр
             }
-            let src = img.as_raw();
-            let mut out = vec![0u8; w * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let s = ((y * f) * iw + x * f) * 4;
-                    let d = (y * w + x) * 4;
-                    out[d] = src[s + 2]; // B
-                    out[d + 1] = src[s + 1]; // G
-                    out[d + 2] = src[s]; // R
-                    out[d + 3] = 255;
-                }
-            }
+            let out = crate::scale::downscale_rgba_to_bgra(img.as_raw(), iw, ih, usize::from(geo.width), usize::from(geo.height));
             Ok(Some(Frame { width: geo.width, height: geo.height, bgra: Bytes::from(out) }))
         })?;
         Ok(frame)
@@ -176,9 +164,9 @@ impl InputSink for MacSink {
     }
 }
 
-pub fn backend() -> Result<(SourceFactory, Box<dyn InputSink>)> {
-    let geo = probe()?;
-    tracing::info!("екран: {}×{} (множник проріджування {}, {:.2} точки на піксель)", geo.width, geo.height, geo.factor, geo.points_per_px);
+pub fn backend(max_width: usize) -> Result<(SourceFactory, Box<dyn InputSink>)> {
+    let geo = probe(max_width)?;
+    tracing::info!("екран: знімок {}×{} → кадр {}×{} ({:.2} точки macOS на піксель кадру)", geo.src_w, geo.src_h, geo.width, geo.height, geo.points_per_px);
     let factory: SourceFactory = Arc::new(move || Ok(Box::new(MacSource { monitor: primary_monitor()?, geo }) as Box<dyn FrameSource>));
     let sink = MacSink { geo, pos: CGPoint { x: geo.origin_x, y: geo.origin_y }, left_down: false, right_down: false, last_click: None };
     Ok((factory, Box::new(sink)))

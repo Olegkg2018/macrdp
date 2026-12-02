@@ -104,25 +104,61 @@ impl CaptureDisplay {
     }
 }
 
+/// Захоплення працює у власній задачі зі своєю частотою й завжди лишає «найсвіжіший» кадр; кодування бере його, коли звільниться.
+/// Так сумарний час кадру — це max(захоплення, кодування), а не їх сума, а запізнілі кадри просто пропускаються.
 struct Updates {
-    source: Box<dyn FrameSource>,
-    interval: tokio::time::Interval,
-    suppressed: Arc<AtomicBool>,
+    rx: tokio::sync::watch::Receiver<Option<Frame>>,
+    task: tokio::task::JoinHandle<()>,
     gfx: Option<GfxPath>,
+}
+
+impl Drop for Updates {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+const CAPTURE_STATS_EVERY: Duration = Duration::from_secs(10);
+
+async fn capture_loop(mut source: Box<dyn FrameSource>, mut interval: tokio::time::Interval, suppressed: Arc<AtomicBool>, tx: tokio::sync::watch::Sender<Option<Frame>>) {
+    let (mut since, mut n, mut sum_ms, mut max_ms) = (std::time::Instant::now(), 0u32, 0.0f64, 0.0f64);
+    loop {
+        interval.tick().await;
+        if suppressed.load(Ordering::Relaxed) {
+            continue; // клієнт згорнув вікно: не захоплюємо
+        }
+        let t0 = std::time::Instant::now();
+        match source.next_frame().await {
+            Ok(Some(f)) if f.is_valid() => {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                (n, sum_ms, max_ms) = (n + 1, sum_ms + ms, max_ms.max(ms));
+                if tx.send(Some(f)).is_err() {
+                    return; // споживача немає — сесія завершена
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("захоплення екрана зупинилось: {e:#}");
+                return; // tx закривається, споживач завершить сесію з помилкою
+            }
+        }
+        if since.elapsed() >= CAPTURE_STATS_EVERY {
+            if n > 0 {
+                tracing::info!("захоплення і масштабування: {:.1} кадр/с, {:.1} мс на кадр (макс {:.0})", f64::from(n) / since.elapsed().as_secs_f64(), sum_ms / f64::from(n), max_ms);
+            }
+            (since, n, sum_ms, max_ms) = (std::time::Instant::now(), 0, 0.0, 0.0);
+        }
+    }
 }
 
 #[async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
         loop {
-            self.interval.tick().await;
-            if self.suppressed.load(Ordering::Relaxed) {
-                continue; // клієнт згорнув вікно: не копимо кадри
+            if self.rx.changed().await.is_err() {
+                return Err(anyhow::anyhow!("джерело кадрів зупинилось"));
             }
-            let Some(f) = self.source.next_frame().await? else { continue };
-            if !f.is_valid() {
-                continue;
-            }
+            let Some(f) = self.rx.borrow_and_update().clone() else { continue };
             if let Some(g) = self.gfx.as_mut() {
                 match tokio::task::block_in_place(|| g.submit(&f)) {
                     Ok(Outcome::Handled) => continue,
@@ -157,7 +193,9 @@ impl RdpServerDisplay for CaptureDisplay {
         let mut interval = tokio::time::interval(Duration::from_millis(1000 / u64::from(self.fps)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let gfx = self.h264.as_ref().map(|(shared, cfg)| GfxPath::new(shared.clone(), *cfg));
-        Ok(Box::new(Updates { source, interval, suppressed: self.suppressed.clone(), gfx }))
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(capture_loop(source, interval, self.suppressed.clone(), tx));
+        Ok(Box::new(Updates { rx, task, gfx }))
     }
 }
 
@@ -201,5 +239,72 @@ mod tests {
         suppressed.store(true, Ordering::Relaxed);
         let r = tokio::time::timeout(Duration::from_secs(1), up.next_update()).await;
         assert!(r.is_err(), "поки клієнт згорнутий, кадрів бути не повинно");
+    }
+
+    struct Counting {
+        n: Arc<std::sync::atomic::AtomicUsize>,
+        fail_after: Option<usize>,
+    }
+
+    #[async_trait]
+    impl FrameSource for Counting {
+        fn size(&self) -> (u16, u16) {
+            (2, 2)
+        }
+
+        async fn next_frame(&mut self) -> Result<Option<Frame>> {
+            let k = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_after.is_some_and(|m| k > m) {
+                anyhow::bail!("тестова помилка захоплення");
+            }
+            let mut v = vec![0u8; 16];
+            v[0] = k.min(255) as u8;
+            Ok(Some(Frame { width: 2, height: 2, bgra: Bytes::from(v) }))
+        }
+    }
+
+    fn counting_display(n: Arc<std::sync::atomic::AtomicUsize>, fail_after: Option<usize>) -> CaptureDisplay {
+        let factory: SourceFactory = Arc::new(move || Ok(Box::new(Counting { n: n.clone(), fail_after: None.or(fail_after) }) as Box<dyn FrameSource>));
+        CaptureDisplay::new(factory, 30, Arc::new(AtomicBool::new(false))).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_consumer_gets_the_latest_frame_not_a_backlog() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut d = counting_display(n.clone(), None);
+        let mut up = d.updates().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await; // «кодувальник» зайнятий, захоплення йде далі
+        match up.next_update().await.unwrap() {
+            Some(DisplayUpdate::Bitmap(b)) => assert!(b.data[0] > 10, "має прийти свіжий кадр, а не перший: {}", b.data[0]),
+            _ => panic!("очікувався Bitmap"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_failure_ends_the_session_with_error() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut d = counting_display(n, Some(2));
+        let mut up = d.updates().await.unwrap();
+        let mut res = Ok(());
+        for _ in 0..10 {
+            if let Err(e) = up.next_update().await {
+                res = Err(e);
+                break;
+            }
+        }
+        assert!(res.is_err(), "помилка захоплення має завершити сесію, а не зависнути");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_updates_stops_capture() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut d = counting_display(n.clone(), None);
+        let up = d.updates().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(up);
+        tokio::task::yield_now().await;
+        let after_drop = n.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(n.load(Ordering::SeqCst), after_drop, "після завершення сесії захоплення не триває");
     }
 }

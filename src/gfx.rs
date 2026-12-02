@@ -19,6 +19,8 @@ use std::time::Instant;
 pub struct H264Settings {
     pub fps: u32,
     pub bitrate_bps: u32,
+    /// Найбільше квантування H.264 (чим менше, тим чіткіше; 51 — без обмеження).
+    pub qp_max: u8,
 }
 
 /// Спільний стан між фабрикою (її створює сервер) і дисплеєм: поточний EGFX-канал підключення та канал подій сервера.
@@ -83,12 +85,52 @@ struct Link {
     last: Option<Bytes>,
 }
 
+/// Лічильники для рядка статистики в журналі (раз на 10 с): за ним видно, що саме гальмує — кодування, канал чи захоплення.
+struct Stats {
+    since: Instant,
+    frames: u32,
+    enc_ms: f64,
+    enc_max_ms: f64,
+    bytes: usize,
+    backpressure: u32,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self { since: Instant::now(), frames: 0, enc_ms: 0.0, enc_max_ms: 0.0, bytes: 0, backpressure: 0 }
+    }
+
+    fn report_if_due(&mut self, size: (u16, u16)) {
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < STATS_EVERY_SECS {
+            return;
+        }
+        if self.frames > 0 || self.backpressure > 0 {
+            let n = f64::from(self.frames.max(1));
+            tracing::info!(
+                "H.264 {}×{}: {:.1} кадр/с, кодування {:.1} мс (макс {:.0}), {:.1} Мбіт/с, пропущено через відставання клієнта: {}",
+                size.0,
+                size.1,
+                f64::from(self.frames) / secs,
+                self.enc_ms / n,
+                self.enc_max_ms,
+                self.bytes as f64 * 8.0 / secs / 1e6,
+                self.backpressure
+            );
+        }
+        *self = Self::new();
+    }
+}
+
+const STATS_EVERY_SECS: f64 = 10.0;
+
 /// Відправник H.264-кадрів для однієї сесії.
 pub struct GfxPath {
     shared: SharedGfx,
     cfg: H264Settings,
     link: Option<Link>,
     started: Instant,
+    stats: Stats,
     /// Кодувальник зламався — до кінця сесії працюємо бітмапами.
     broken: bool,
 }
@@ -97,7 +139,7 @@ const QP: u8 = 24;
 
 impl GfxPath {
     pub fn new(shared: SharedGfx, cfg: H264Settings) -> Self {
-        Self { shared, cfg, link: None, started: Instant::now(), broken: false }
+        Self { shared, cfg, link: None, started: Instant::now(), stats: Stats::new(), broken: false }
     }
 
     fn current_handle(&self) -> Option<GfxServerHandle> {
@@ -137,11 +179,13 @@ impl GfxPath {
                 return Ok(Outcome::NotAvailable);
             }
             if server.should_backpressure() {
+                self.stats.backpressure += 1;
+                self.stats.report_if_due(self.link.as_ref().map_or((f.width, f.height), |l| l.enc.coded_size()));
                 return Ok(Outcome::Handled); // клієнт ще не підтвердив попередні кадри — цей пропускаємо
             }
         }
         if self.link.is_none() {
-            let enc = match H264Encoder::new(f.width, f.height, self.cfg.fps, self.cfg.bitrate_bps) {
+            let enc = match H264Encoder::new(f.width, f.height, self.cfg.fps, self.cfg.bitrate_bps, self.cfg.qp_max) {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!("H.264 недоступний, працюю бітмапами: {e:#}");
@@ -165,7 +209,13 @@ impl GfxPath {
             link.surface = Some(id);
             link.enc.force_keyframe();
         }
+        let t0 = Instant::now();
         let Some(stream) = link.enc.encode(f)? else { return Ok(Outcome::Handled) };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.stats.frames += 1;
+        self.stats.enc_ms += ms;
+        self.stats.enc_max_ms = self.stats.enc_max_ms.max(ms);
+        self.stats.bytes += stream.len();
         let surface = link.surface.expect("створено вище");
         let ts = self.started.elapsed().as_millis() as u32;
         let mut server = handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,6 +228,7 @@ impl GfxPath {
         }
         link.last = Some(f.bgra.clone());
         Self::flush(&self.shared, &mut server)?;
+        self.stats.report_if_due(link.enc.coded_size());
         Ok(Outcome::Handled)
     }
 }
@@ -224,14 +275,14 @@ mod tests {
 
     #[test]
     fn without_channel_falls_back_to_bitmaps() {
-        let mut p = GfxPath::new(Arc::default(), H264Settings { fps: 30, bitrate_bps: 1_000_000 });
+        let mut p = GfxPath::new(Arc::default(), H264Settings { fps: 30, bitrate_bps: 1_000_000, qp_max: 38 });
         assert_eq!(p.submit(&frame(0)).unwrap(), Outcome::NotAvailable);
     }
 
     #[test]
     fn client_without_avc420_falls_back() {
         let (_h, shared, mut rx) = negotiate(false);
-        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 1_000_000 });
+        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 1_000_000, qp_max: 38 });
         assert_eq!(p.submit(&frame(0)).unwrap(), Outcome::NotAvailable);
         assert_eq!(drain(&mut rx), 0, "нічого не має відправлятись, якщо клієнт не вміє H.264");
     }
@@ -239,7 +290,7 @@ mod tests {
     #[test]
     fn first_frame_creates_surface_then_sends_video() {
         let (_h, shared, mut rx) = negotiate(true);
-        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000 });
+        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000, qp_max: 38 });
         assert_eq!(p.submit(&frame(0)).unwrap(), Outcome::Handled);
         // ResetGraphics + CreateSurface + MapSurface + StartFrame + WireToSurface + EndFrame (+ можливі додаткові)
         assert!(drain(&mut rx) >= 6, "очікувалась послідовність створення поверхні й кадру");
@@ -248,7 +299,7 @@ mod tests {
     #[test]
     fn unchanged_screen_sends_nothing_and_changed_one_sends_again() {
         let (h, shared, mut rx) = negotiate(true);
-        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000 });
+        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000, qp_max: 38 });
         p.submit(&frame(0)).unwrap();
         drain(&mut rx);
         // клієнт підтвердив кадр, інакше спрацює відставання
@@ -268,7 +319,7 @@ mod tests {
     #[test]
     fn backpressure_skips_frames_instead_of_flooding() {
         let (_h, shared, mut rx) = negotiate(true);
-        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000 });
+        let mut p = GfxPath::new(shared, H264Settings { fps: 30, bitrate_bps: 2_000_000, qp_max: 38 });
         // клієнт нічого не підтверджує: після ліміту кадрів у польоті нові не відправляються
         let mut sent_rounds = 0;
         for t in 0..20 {
@@ -283,7 +334,7 @@ mod tests {
     #[test]
     fn new_connection_starts_over() {
         let (_h1, shared, mut rx) = negotiate(true);
-        let mut p = GfxPath::new(shared.clone(), H264Settings { fps: 30, bitrate_bps: 2_000_000 });
+        let mut p = GfxPath::new(shared.clone(), H264Settings { fps: 30, bitrate_bps: 2_000_000, qp_max: 38 });
         p.submit(&frame(0)).unwrap();
         drain(&mut rx);
         // друге підключення: фабрика створює новий канал
