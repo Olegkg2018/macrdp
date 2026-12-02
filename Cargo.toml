@@ -8,7 +8,9 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 openh264 = "0.9"
 ironrdp-egfx = "0.3"
+ironrdp-cliprdr = "0.7"
 ironrdp-core = "0.2"
+arboard = { version = "3", default-features = false }
 ironrdp-dvc = "0.8"
 ironrdp-svc = "0.8"
 anyhow = "1"
