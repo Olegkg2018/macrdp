@@ -14,11 +14,13 @@ pub fn target_size(iw: usize, ih: usize, max_width: usize) -> (usize, usize) {
 }
 
 /// Розмір кадру, що вміщується в робочий стіл клієнта (не більше за нього, пропорції екрана збережено, сторони парні)
-/// і не ширший за `max_width`. Без цього mstsc показує вікно з прокруткою, якщо екран Mac має інші пропорції, ніж монітор Windows.
+/// і не ширший за `max_width`. Сторони кратні 16. Без цього mstsc показує вікно з прокруткою, якщо екран Mac має інші пропорції, ніж монітор Windows.
 pub fn fit_size(src_w: usize, src_h: usize, client_w: usize, client_h: usize, max_width: usize) -> (usize, usize) {
     let (sw, sh) = (src_w.max(2) as f64, src_h.max(2) as f64);
     let k = (client_w.max(64) as f64 / sw).min(client_h.max(64) as f64 / sh).min(max_width.max(2) as f64 / sw).min(1.0);
-    (((sw * k).round() as usize).max(2) & !1, ((sh * k).round() as usize).max(2) & !1)
+    // кратно 16: H.264 кодує блоками 16×16, і поверхня EGFX не має виходити за межі робочого столу (інакше mstsc ламає картинку)
+    let a16 = |v: f64| (((v * k).floor() as usize) & !15).max(16);
+    (a16(sw), a16(sh))
 }
 
 /// Ваги для одного вихідного пікселя: з якого вхідного починаються й скільки відсотків (у 1/256) дає кожен. Сума = 256.
@@ -125,19 +127,19 @@ mod tests {
     #[test]
     fn fit_size_never_exceeds_the_client_window() {
         // Mac 16:10 у моніторі 16:9: обмежує висота
-        assert_eq!(fit_size(2880, 1800, 1920, 1080, 1920), (1728, 1080));
+        assert_eq!(fit_size(2880, 1800, 1920, 1080, 1920), (1728, 1072));
         // моніторі 16:10 — повна ширина
         assert_eq!(fit_size(2880, 1800, 1920, 1200, 1920), (1920, 1200));
         // клієнт більший за екран: не збільшуємо
-        assert_eq!(fit_size(1440, 900, 3840, 2160, 3840), (1440, 900));
+        assert_eq!(fit_size(1440, 900, 3840, 2160, 3840), (1440, 896));
         // обмеження max_width працює разом із клієнтом
         let (w, h) = fit_size(2880, 1800, 2560, 1600, 1600);
-        assert_eq!((w, h), (1600, 1000));
+        assert_eq!((w, h), (1600, 992));
         for (cw, ch) in [(1024, 768), (800, 600), (1366, 768), (5120, 1440), (10, 10)] {
             let (w, h) = fit_size(2880, 1800, cw, ch, 3840);
-            assert!(w % 2 == 0 && h % 2 == 0 && w >= 2 && h >= 2, "{cw}x{ch} → {w}x{h}");
+            assert!(w % 16 == 0 && h % 16 == 0 && w >= 16 && h >= 16, "{cw}x{ch} → {w}x{h}");
             assert!(w <= cw.max(64) && h <= ch.max(64), "{cw}x{ch} → {w}x{h} більше за вікно");
-            assert!(((w as f64 / h as f64) - 1.6).abs() < 0.05, "пропорції збережено: {w}x{h}");
+            assert!(cw < 200 || ((w as f64 / h as f64) - 1.6).abs() < 0.05, "пропорції збережено: {w}x{h}");
         }
     }
 
