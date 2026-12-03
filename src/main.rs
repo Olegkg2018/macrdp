@@ -123,8 +123,17 @@ async fn main() -> Result<()> {
 fn backend(synthetic: bool, max_width: usize) -> Result<(capture::SourceFactory, Box<dyn input::InputSink>, Option<capture::FitFn>)> {
     if synthetic {
         let max = std::env::var("MACRDP_SYNTHETIC_FRAMES").ok().and_then(|v| v.parse().ok());
-        let f: capture::SourceFactory = Arc::new(move || Ok(Box::new(capture::SyntheticSource::new(1024, 640).limited(max)) as Box<dyn capture::FrameSource>));
-        return Ok((f, Box::new(input::RecordingSink::default()), None));
+        let size = Arc::new(std::sync::Mutex::new((1024u16, 640u16)));
+        let for_source = size.clone();
+        let f: capture::SourceFactory = Arc::new(move || {
+            let (w, h) = *for_source.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(Box::new(capture::SyntheticSource::new(w, h).limited(max)) as Box<dyn capture::FrameSource>)
+        });
+        let fit: capture::FitFn = Arc::new(move |w, h| {
+            *size.lock().unwrap_or_else(|e| e.into_inner()) = (w & !1, h & !1);
+            (w & !1, h & !1)
+        });
+        return Ok((f, Box::new(input::RecordingSink::default()), Some(fit)));
     }
     #[cfg(target_os = "macos")]
     {

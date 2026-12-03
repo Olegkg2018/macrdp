@@ -17,13 +17,18 @@ MACRDP_SYNTHETIC_FRAMES=12 target/debug/macrdp run --synthetic >"$MACRDP_DIR/ser
 for i in $(seq 1 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.2; done
 
 PROBE=tools/probe/target/debug/probe
-shot() { timeout 40 $PROBE --host 127.0.0.1 --port "$PORT" -u tester -p "$1" -o "$2" >"$MACRDP_DIR/probe.log" 2>&1; }
+# маленьке вікно за замовчуванням: у debug-збірці великі бітмапи кодуються секундами, і клієнт не дочікується кадру
+shot() { PROBE_SIZE=${PROBE_SIZE:-1024x640} timeout 40 $PROBE --host 127.0.0.1 --port "$PORT" -u tester -p "$1" -o "$2" >"$MACRDP_DIR/probe.log" 2>&1; }
 
 echo "== мережа"
 if ss -ltn 2>/dev/null | grep -E ":$PORT\b" | grep -qv "127.0.0.1:$PORT"; then bad "порт слухає не лише loopback"; else ok "слухає лише 127.0.0.1:$PORT"; fi
 
 echo "== вхід"
 if shot "$PASS" "$MACRDP_DIR/ok.png" && [ -s "$MACRDP_DIR/ok.png" ]; then ok "правильний пароль: знімок отримано ($(stat -c%s "$MACRDP_DIR/ok.png") байт)"; else bad "правильний пароль не працює"; tail -5 "$MACRDP_DIR/probe.log"; fi
+png_size() { python3 -c 'import struct,sys;print("%dx%d"%struct.unpack(">II",open(sys.argv[1],"rb").read()[16:24]))' "$1"; }
+for sz in 1920x1080 1366x768; do
+  if PROBE_SIZE=$sz shot "$PASS" "$MACRDP_DIR/s.png" && [ "$(png_size "$MACRDP_DIR/s.png")" = "$sz" ] && grep -q "розмір кадру ${sz/x/×}" "$MACRDP_DIR/server.log"; then ok "вікно $sz: робочий стіл і кадр того самого розміру"; else bad "вікно $sz: розмір не збігається ($(png_size "$MACRDP_DIR/s.png" 2>/dev/null))"; fi
+done
 python3 - "$MACRDP_DIR/ok.png" <<'PY' && ok "знімок не порожній (є різні кольори, смуга й градієнт)" || bad "знімок порожній"
 import sys,zlib,struct
 d=open(sys.argv[1],'rb').read()

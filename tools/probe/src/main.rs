@@ -207,6 +207,16 @@ fn run(config: RunConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Розмір вікна клієнта: PROBE_SIZE=1920x1080 (інакше 1280x1024).
+fn probe_size() -> connector::DesktopSize {
+    let parsed = std::env::var("PROBE_SIZE").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    });
+    let (width, height) = parsed.unwrap_or((1280, 1024));
+    connector::DesktopSize { width, height }
+}
+
 fn build_config(
     username: String,
     password: String,
@@ -231,10 +241,7 @@ fn build_config(
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: connector::DesktopSize {
-            width: 1280,
-            height: 1024,
-        },
+        desktop_size: probe_size(),
         bitmap: None,
         client_build: 0,
         client_name: "ironrdp-screenshot-example".to_owned(),

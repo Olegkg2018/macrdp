@@ -13,14 +13,56 @@ pub fn target_size(iw: usize, ih: usize, max_width: usize) -> (usize, usize) {
     (w.max(2) & !1, h.max(2) & !1)
 }
 
-/// Розмір кадру, що вміщується в робочий стіл клієнта (не більше за нього, пропорції екрана збережено, сторони парні)
-/// і не ширший за `max_width`. Сторони кратні 16. Без цього mstsc показує вікно з прокруткою, якщо екран Mac має інші пропорції, ніж монітор Windows.
+/// Розмір зображення, що вміщується в `client` (пропорції екрана збережено, без збільшення, сторони парні) і не ширший за `max_width`.
 pub fn fit_size(src_w: usize, src_h: usize, client_w: usize, client_h: usize, max_width: usize) -> (usize, usize) {
     let (sw, sh) = (src_w.max(2) as f64, src_h.max(2) as f64);
     let k = (client_w.max(64) as f64 / sw).min(client_h.max(64) as f64 / sh).min(max_width.max(2) as f64 / sw).min(1.0);
-    // кратно 16: H.264 кодує блоками 16×16, і поверхня EGFX не має виходити за межі робочого столу (інакше mstsc ламає картинку)
-    let a16 = |v: f64| (((v * k).floor() as usize) & !15).max(16);
-    (a16(sw), a16(sh))
+    (((sw * k).round() as usize).max(2) & !1, ((sh * k).round() as usize).max(2) & !1)
+}
+
+/// Кадр = весь робочий стіл клієнта; екран Mac лежить у ньому по центру, решта чорна.
+/// Розмір столу мусить точно збігатися з вікном клієнта, тому пропорції зберігаємо полями, а не зміною розміру кадру.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub canvas_w: usize,
+    pub canvas_h: usize,
+    pub img_w: usize,
+    pub img_h: usize,
+    pub off_x: usize,
+    pub off_y: usize,
+}
+
+impl Layout {
+    /// Без полів: стіл дорівнює зображенню.
+    pub fn exact(w: usize, h: usize) -> Self {
+        Self { canvas_w: w, canvas_h: h, img_w: w, img_h: h, off_x: 0, off_y: 0 }
+    }
+
+    pub fn for_client(src_w: usize, src_h: usize, client_w: usize, client_h: usize, max_width: usize) -> Self {
+        let (canvas_w, canvas_h) = (client_w.max(64) & !1, client_h.max(64) & !1);
+        let (img_w, img_h) = fit_size(src_w, src_h, canvas_w, canvas_h, max_width);
+        Self { canvas_w, canvas_h, img_w, img_h, off_x: (canvas_w - img_w) / 2, off_y: (canvas_h - img_h) / 2 }
+    }
+
+    /// Координати клієнта → координати всередині зображення; клацання по полях притискаються до краю.
+    pub fn to_image(&self, x: u16, y: u16) -> (usize, usize) {
+        let map = |v: u16, off: usize, len: usize| usize::from(v).saturating_sub(off).min(len.saturating_sub(1));
+        (map(x, self.off_x, self.img_w), map(y, self.off_y, self.img_h))
+    }
+
+    /// Зображення img_w×img_h (BGRA) → кадр canvas_w×canvas_h з чорними полями.
+    pub fn place(&self, img: Vec<u8>) -> Vec<u8> {
+        assert_eq!(img.len(), self.img_w * self.img_h * 4);
+        if (self.img_w, self.img_h) == (self.canvas_w, self.canvas_h) {
+            return img;
+        }
+        let mut out = [0u8, 0, 0, 255].repeat(self.canvas_w * self.canvas_h);
+        for (y, row) in img.chunks_exact(self.img_w * 4).enumerate() {
+            let at = ((y + self.off_y) * self.canvas_w + self.off_x) * 4;
+            out[at..at + row.len()].copy_from_slice(row);
+        }
+        out
+    }
 }
 
 /// Ваги для одного вихідного пікселя: з якого вхідного починаються й скільки відсотків (у 1/256) дає кожен. Сума = 256.
@@ -127,20 +169,52 @@ mod tests {
     #[test]
     fn fit_size_never_exceeds_the_client_window() {
         // Mac 16:10 у моніторі 16:9: обмежує висота
-        assert_eq!(fit_size(2880, 1800, 1920, 1080, 1920), (1728, 1072));
+        assert_eq!(fit_size(2880, 1800, 1920, 1080, 1920), (1728, 1080));
         // моніторі 16:10 — повна ширина
         assert_eq!(fit_size(2880, 1800, 1920, 1200, 1920), (1920, 1200));
         // клієнт більший за екран: не збільшуємо
-        assert_eq!(fit_size(1440, 900, 3840, 2160, 3840), (1440, 896));
+        assert_eq!(fit_size(1440, 900, 3840, 2160, 3840), (1440, 900));
         // обмеження max_width працює разом із клієнтом
         let (w, h) = fit_size(2880, 1800, 2560, 1600, 1600);
-        assert_eq!((w, h), (1600, 992));
+        assert_eq!((w, h), (1600, 1000));
         for (cw, ch) in [(1024, 768), (800, 600), (1366, 768), (5120, 1440), (10, 10)] {
             let (w, h) = fit_size(2880, 1800, cw, ch, 3840);
-            assert!(w % 16 == 0 && h % 16 == 0 && w >= 16 && h >= 16, "{cw}x{ch} → {w}x{h}");
+            assert!(w % 2 == 0 && h % 2 == 0 && w >= 2 && h >= 2, "{cw}x{ch} → {w}x{h}");
             assert!(w <= cw.max(64) && h <= ch.max(64), "{cw}x{ch} → {w}x{h} більше за вікно");
             assert!(cw < 200 || ((w as f64 / h as f64) - 1.6).abs() < 0.05, "пропорції збережено: {w}x{h}");
         }
+    }
+
+    #[test]
+    fn layout_frame_is_exactly_the_client_window() {
+        let l = Layout::for_client(2880, 1800, 1920, 1080, 1920);
+        assert_eq!(l, Layout { canvas_w: 1920, canvas_h: 1080, img_w: 1728, img_h: 1080, off_x: 96, off_y: 0 });
+        for (cw, ch) in [(1366, 768), (1920, 1200), (3840, 2160), (801, 601), (10, 10)] {
+            let l = Layout::for_client(2880, 1800, cw, ch, 1920);
+            assert_eq!((l.canvas_w, l.canvas_h), (cw.max(64) & !1, ch.max(64) & !1));
+            assert!(l.off_x + l.img_w <= l.canvas_w && l.off_y + l.img_h <= l.canvas_h, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn layout_maps_pointer_through_the_black_bars() {
+        let l = Layout::for_client(2880, 1800, 1920, 1080, 1920);
+        assert_eq!(l.to_image(96, 0), (0, 0));
+        assert_eq!(l.to_image(960, 540), (864, 540));
+        assert_eq!(l.to_image(0, 0), (0, 0)); // ліве поле
+        assert_eq!(l.to_image(u16::MAX, u16::MAX), (1727, 1079)); // за межами столу
+    }
+
+    #[test]
+    fn layout_places_image_in_the_middle_of_black_canvas() {
+        let l = Layout { canvas_w: 4, canvas_h: 3, img_w: 2, img_h: 1, off_x: 1, off_y: 1 };
+        let out = l.place(vec![9u8; 8]);
+        assert_eq!(out.len(), 48);
+        for (i, p) in out.chunks_exact(4).enumerate() {
+            let want: [u8; 4] = if i == 5 || i == 6 { [9; 4] } else { [0, 0, 0, 255] };
+            assert_eq!(p, want, "піксель {i}");
+        }
+        assert_eq!(Layout::exact(2, 1).place(vec![7u8; 8]), vec![7u8; 8]);
     }
 
     #[test]

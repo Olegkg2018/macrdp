@@ -49,6 +49,7 @@ impl ConnectionHandler for Gate {
 }
 
 pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input: RdpInput, limiter: Arc<Mutex<AttemptLimiter>>, h264: Option<H264Settings>, clipboard: Option<Arc<dyn ClipboardPort>>, fit: Option<FitFn>) -> Result<RdpServer> {
+    let honor = fit.is_some();
     let suppressed = Arc::new(AtomicBool::new(false));
     let mut display = CaptureDisplay::new(source, cfg.fps, suppressed.clone())?;
     if let Some(f) = fit {
@@ -66,6 +67,9 @@ pub fn build(cfg: &Config, ident: &TlsIdentityCtx, source: SourceFactory, input:
         .with_display_handler(display)
         .with_connection_handler(Some(Box::new(Gate { limiter, input })))
         .with_display_suppressed_handle(suppressed)
+        // Без цього сервер оголошує клієнту попередній розмір столу ще ДО `request_initial_size`, і кадри з ним не збігаються
+        // (mstsc показує порожній екран). Вмикаємо лише коли дисплей справді підлаштовується під клієнта.
+        .with_honor_client_desktop_size(honor)
         .with_cliprdr_factory(clipboard.map(|p| Box::new(ClipFactory::new(p)) as Box<dyn ironrdp_server::CliprdrServerFactory>))
         .with_gfx_factory(h264.map(|_| Box::new(GfxFactory::new(shared)) as Box<dyn ironrdp_server::GfxServerFactory>))
         .build();
